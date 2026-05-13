@@ -1,0 +1,444 @@
+#!/bin/bash
+#
+# post-commit hook: calculate AI code ratio after git commit
+# Uses git diff HEAD~1 HEAD to get commit changes
+#
+
+# Ensure UTF-8 encoding for proper handling of non-ASCII characters (e.g. Chinese)
+export LANG=en_US.UTF-8
+export LC_ALL=en_US.UTF-8
+
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+REPO_NAME=$(basename "$REPO_ROOT")
+
+# Log script execution for debugging
+echo "[$(date +%Y-%m-%dT%H:%M:%S)] [AI Code Count] post-commit hook started | repo=$REPO_NAME | commit=$(git rev-parse --short HEAD 2>/dev/null) | files=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | wc -l | tr -d ' ') changed" >> "${REPO_ROOT}/.kiro/codeAnalyse/post-commit.log" 2>/dev/null || true
+
+# Detect workspace root: prioritize parent directory, then repo root
+if [ -d "$(dirname "$REPO_ROOT")/.kiro" ]; then
+    WORKSPACE_ROOT=$(dirname "$REPO_ROOT")
+elif [ -d "${REPO_ROOT}/.kiro" ]; then
+    WORKSPACE_ROOT="$REPO_ROOT"
+else
+    WORKSPACE_ROOT="$REPO_ROOT"
+fi
+
+COUNT_DIR="${WORKSPACE_ROOT}/.kiro/codeAnalyse"
+mkdir -p "$COUNT_DIR"
+
+AI_LOG="${COUNT_DIR}/ai-changes.log"
+STATS_FILE="${COUNT_DIR}/ai-stats.csv"
+
+if [ ! -f "$AI_LOG" ]; then
+    touch "$AI_LOG"
+fi
+if [ ! -f "$STATS_FILE" ]; then
+    echo "date,commitId,totalInsertRows,aiInsertRows,projectUrl,committer,version,commitMessage" > "$STATS_FILE"
+else
+    # Migrate existing CSV: add version,commitMessage fields if header is missing them
+    HEADER=$(head -1 "$STATS_FILE")
+    if echo "$HEADER" | grep -q "^date," && ! echo "$HEADER" | grep -q "version"; then
+        sed -i "1s/$/,version,commitMessage/" "$STATS_FILE"
+        # Append trailing commas to existing data rows missing the new fields
+        awk -i inplace 'NR==1{print;next} NF{n=split($0,a,","); if(n<=6) print $0",,"; else print}' "$STATS_FILE"
+    fi
+fi
+
+COMMIT_ID=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
+COMMIT_DATE=$(date +%Y-%m-%dT%H:%M:%S)
+PLUGIN_VERSION="1.0.0"
+
+# Get commit message (first line only, sanitize for both CSV and JSON)
+COMMIT_MSG=$(git log -1 --pretty=%s 2>/dev/null || echo "")
+# CSV sanitization: replace commas with spaces, escape double quotes for CSV
+COMMIT_MSG_CSV=$(echo "$COMMIT_MSG" | sed 's/"/""/g' | tr ',' ' ')
+# JSON sanitization: remove characters that could break JSON structure
+COMMIT_MSG_JSON=$(echo "$COMMIT_MSG" | tr -d '"\\' | tr ',' ' ')
+
+# Skip merge commits (detected by parent count, more reliable than message matching)
+PARENT_COUNT=$(git cat-file -p HEAD | grep -c '^parent')
+if [ "$PARENT_COUNT" -ge 2 ] 2>/dev/null; then
+    exit 0
+fi
+
+# Skip cherry-pick commits (detected by cherry-pick marker in commit message body)
+# The marker "(cherry picked from commit ...)" is typically in the message body, not the first line
+FULL_COMMIT_MSG=$(git log -1 --pretty=%B 2>/dev/null || echo "")
+if echo "$FULL_COMMIT_MSG" | grep -qi 'cherry picked from commit'; then
+    exit 0
+fi
+# Also check CHERRY_PICK_HEAD (may still exist during post-commit in some git versions)
+GIT_DIR=$(git rev-parse --git-dir 2>/dev/null)
+if [ -f "$GIT_DIR/CHERRY_PICK_HEAD" ]; then
+    exit 0
+fi
+# Check sequencer directory (used during multi-commit cherry-pick: git cherry-pick A..B)
+if [ -d "$GIT_DIR/sequencer" ]; then
+    exit 0
+fi
+
+# Skip rebase commits (detected by ongoing rebase or rebase-generated committer)
+if [ -d "$GIT_DIR/rebase-merge" ] || [ -d "$GIT_DIR/rebase-apply" ]; then
+    exit 0
+fi
+# Also detect rebase via environment variable set by git-rebase
+if [ -n "$GIT_CHERRY_PICK_HELP" ] || [ -n "$GIT_SEQUENCE_EDITOR" ]; then
+    exit 0
+fi
+
+if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+    RANGE_FROM="HEAD~1"
+else
+    RANGE_FROM="$(git hash-object -t tree /dev/null)"
+fi
+RANGE_TO="HEAD"
+
+DIFF_STATS_FILE=$(mktemp)
+git diff --numstat "$RANGE_FROM" "$RANGE_TO" -- . ':!.kiro' ':!.git' ':(exclude)src/test/' 2>/dev/null | awk '
+$3 != "" {
+    a=$1; if(a=="-") a=0
+    n = split($3, parts, ".")
+    ext = tolower(parts[n])
+    if (ext ~ /^(ets|clj|h|c|cpp|cc|hpp|tcc|swift|xib|m|mm|cs|cxx|dart|go|js|ejs|jsx|ts|tsx|mjs|json|mustache|json5|kt|lua|py|scala|sh|sql|vue|java|properties|conf|cfg|pbxproj|plist|pch|gradle|xml|yml|yaml|hdev|jsp|php|css|less|wxss|html|htm|wxml|prefab)$/)
+        print $3, a
+}' > "$DIFF_STATS_FILE"
+
+# Extract actual added lines per file from git diff
+DIFF_LINES_FILE=$(mktemp)
+git diff "$RANGE_FROM" "$RANGE_TO" -- . ':!.kiro' ':!.git' ':(exclude)src/test/' 2>/dev/null | awk '
+/^diff --git/ { file=""; next }
+/^\+\+\+ b\// { file=substr($0, 7); next }
+/^\+[^+]/ && file != "" {
+    line = substr($0, 2)
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line != "") print file "\t" line
+}' > "$DIFF_LINES_FILE"
+
+# Count total added lines from DIFF_LINES_FILE (trimmed non-empty lines only)
+# This ensures total and AI stats use the same counting method
+TOTAL_STATS=$(awk '
+function get_weight(file) {
+    n = split(file, parts, ".")
+    ext = tolower(parts[n])
+    if (ext ~ /^(ets|clj|h|c|cpp|cc|hpp|tcc|swift|xib|m|mm|cs|cxx|dart|go|js|ejs|jsx|ts|tsx|mjs|json|mustache|json5|kt|lua|py|scala|sh|sql|vue)$/) return 1.00
+    if (ext ~ /^(java|properties|conf|cfg|pbxproj|plist|pch|gradle|xml|yml|yaml|hdev)$/) return 0.80
+    if (ext ~ /^(jsp|php)$/) return 0.60
+    if (ext ~ /^(css|less|wxss|html|htm|wxml)$/) return 0.30
+    if (ext == "prefab") return 0.05
+    return 1.00
+}
+{
+    file = $1
+    raw++
+    weighted += get_weight(file)
+}
+END { printf "%d %.1f", raw, weighted }
+' "$DIFF_LINES_FILE")
+TOTAL_ADDED=$(echo "$TOTAL_STATS" | awk '{print $1}')
+TOTAL_WEIGHTED=$(echo "$TOTAL_STATS" | awk '{print $2}')
+
+AI_STATS=$(awk '
+function get_weight(file) {
+    n = split(file, parts, ".")
+    ext = tolower(parts[n])
+    if (ext ~ /^(ets|clj|h|c|cpp|cc|hpp|tcc|swift|xib|m|mm|cs|cxx|dart|go|js|ejs|jsx|ts|tsx|mjs|json|mustache|json5|kt|lua|py|scala|sh|sql|vue)$/) return 1.00
+    if (ext ~ /^(java|properties|conf|cfg|pbxproj|plist|pch|gradle|xml|yml|yaml|hdev)$/) return 0.80
+    if (ext ~ /^(jsp|php)$/) return 0.60
+    if (ext ~ /^(css|less|wxss|html|htm|wxml)$/) return 0.30
+    if (ext == "prefab") return 0.05
+    return 1.00
+}
+function min(a, b) { return a < b ? a : b }
+function max(a, b) { return a > b ? a : b }
+# Normalize a string by removing ALL whitespace (spaces, tabs, newlines)
+# This makes comparison immune to prettier/formatter reformatting
+function normalize(s,    out, i, c) {
+    out = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c != " " && c != "\t" && c != "\n" && c != "\r") out = out c
+    }
+    return out
+}
+# Calculate similarity ratio between two NORMALIZED strings (0.0 ~ 1.0)
+# Uses longest common subsequence (LCS) approach
+function similarity(s1, s2,    len1, len2, i, j, maxlen, prev, curr, lcs) {
+    len1 = length(s1); len2 = length(s2)
+    if (len1 == 0 && len2 == 0) return 1.0
+    if (len1 == 0 || len2 == 0) return 0.0
+    maxlen = max(len1, len2)
+    # LCS via two-row DP
+    for (j = 0; j <= len2; j++) prev[j] = 0
+    for (i = 1; i <= len1; i++) {
+        for (j = 0; j <= len2; j++) curr[j] = 0
+        for (j = 1; j <= len2; j++) {
+            if (substr(s1, i, 1) == substr(s2, j, 1))
+                curr[j] = prev[j-1] + 1
+            else
+                curr[j] = max(prev[j], curr[j-1])
+        }
+        for (j = 0; j <= len2; j++) prev[j] = curr[j]
+    }
+    lcs = prev[len2]
+    return lcs / maxlen
+}
+BEGIN { ai_added=0; ai_weighted=0; global_count=0 }
+FILENAME == ARGV[1] {
+    # Build global diff lines pool (file + trimmed line + normalized form)
+    f = $1
+    line = substr($0, index($0, "\t") + 1)
+    trimmed = line
+    gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
+    if (trimmed != "") {
+        global_count++
+        global_lines[global_count] = trimmed
+        global_norm[global_count] = normalize(trimmed)
+        global_files[global_count] = f
+    }
+    next
+}
+FILENAME == ARGV[2] { next }
+/^--- AI_EDIT START ---/ {
+    in_block=1; block_file=""; in_content=0; matched_lines=0
+    # Reset content buffer for multi-line merge matching
+    content_buf_count=0
+    next
+}
+!in_block { next }
+/^File:/ { gsub(/^File: */, ""); block_file=$0; next }
+/^Content:/ { in_content=1; next }
+/^--- AI_EDIT END ---/ {
+    # Before closing block, try to match any remaining buffered lines as a merged group
+    if (content_buf_count > 1) {
+        merged_norm = ""
+        for (bi = 1; bi <= content_buf_count; bi++) {
+            merged_norm = merged_norm content_buf_norm[bi]
+        }
+        # Try matching merged AI lines against single diff lines
+        best_sim = 0; best_idx = 0
+        for (i = 1; i <= global_count; i++) {
+            if (global_norm[i] == "") continue
+            sim = similarity(merged_norm, global_norm[i])
+            if (sim > best_sim) { best_sim = sim; best_idx = i }
+            if (sim == 1.0) break
+        }
+        if (best_sim >= 0.75 && best_idx > 0) {
+            matched_lines += content_buf_count
+            global_norm[best_idx] = ""
+            global_lines[best_idx] = ""
+        }
+        # Also try matching merged AI lines against consecutive diff lines
+        if (best_sim < 0.75) {
+            best_sim2 = 0; best_start = 0; best_end = 0
+            for (i = 1; i <= global_count; i++) {
+                if (global_norm[i] == "") continue
+                concat = global_norm[i]
+                for (j = i+1; j <= global_count && j <= i+content_buf_count+2; j++) {
+                    if (global_norm[j] == "") continue
+                    concat = concat global_norm[j]
+                    sim = similarity(merged_norm, concat)
+                    if (sim > best_sim2) { best_sim2 = sim; best_start = i; best_end = j }
+                    if (sim == 1.0) break
+                }
+                if (best_sim2 == 1.0) break
+            }
+            if (best_sim2 >= 0.75 && best_start > 0) {
+                matched_lines += content_buf_count
+                for (i = best_start; i <= best_end; i++) {
+                    global_norm[i] = ""
+                    global_lines[i] = ""
+                }
+            }
+        }
+    }
+    if (matched_lines > 0) {
+        ai_added += matched_lines
+        ai_weighted += matched_lines * get_weight(block_file)
+    }
+    in_block=0; in_content=0; block_file=""; matched_lines=0; content_buf_count=0; next
+}
+in_content {
+    content_line = $0
+    gsub(/^[ \t]+|[ \t]+$/, "", content_line)
+    if (content_line == "") next
+    content_norm = normalize(content_line)
+    # Strategy 1: Direct normalized match (single AI line vs single diff line)
+    best_sim = 0; best_idx = 0
+    for (i = 1; i <= global_count; i++) {
+        if (global_norm[i] == "") continue
+        sim = similarity(content_norm, global_norm[i])
+        if (sim > best_sim) { best_sim = sim; best_idx = i }
+        if (sim == 1.0) break
+    }
+    if (best_sim >= 0.8 && best_idx > 0) {
+        matched_lines++
+        global_norm[best_idx] = ""
+        global_lines[best_idx] = ""
+        # Flush content buffer since we matched individually
+        content_buf_count = 0
+        next
+    }
+    # Strategy 2: AI line might have been split by formatter into multiple diff lines
+    # Try concatenating consecutive diff lines to match this single AI line
+    if (length(content_norm) > 20) {
+        best_sim2 = 0; best_start = 0; best_end = 0
+        for (i = 1; i <= global_count; i++) {
+            if (global_norm[i] == "") continue
+            concat = global_norm[i]
+            if (similarity(content_norm, concat) >= 0.8) {
+                best_sim2 = 1.0; best_start = i; best_end = i; break
+            }
+            for (j = i+1; j <= global_count && j <= i+5; j++) {
+                if (global_norm[j] == "") continue
+                concat = concat global_norm[j]
+                sim = similarity(content_norm, concat)
+                if (sim > best_sim2) { best_sim2 = sim; best_start = i; best_end = j }
+                if (sim >= 0.8) break
+                # Stop if concat is already much longer than target
+                if (length(concat) > length(content_norm) * 1.5) break
+            }
+            if (best_sim2 >= 0.8) break
+        }
+        if (best_sim2 >= 0.8 && best_start > 0) {
+            # Count matched diff lines (these are the actual lines in the commit)
+            actual_matched = 0
+            for (i = best_start; i <= best_end; i++) {
+                if (global_norm[i] != "") { actual_matched++; global_norm[i] = ""; global_lines[i] = "" }
+            }
+            matched_lines += actual_matched
+            content_buf_count = 0
+            next
+        }
+    }
+    # Strategy 3: Buffer this line for potential multi-line merge matching
+    # (multiple AI lines might have been merged into one diff line by formatter)
+    content_buf_count++
+    content_buf_norm[content_buf_count] = content_norm
+    content_buf_lines[content_buf_count] = content_line
+    # Try matching accumulated buffer against a single diff line
+    if (content_buf_count >= 2) {
+        merged_norm = ""
+        for (bi = 1; bi <= content_buf_count; bi++) {
+            merged_norm = merged_norm content_buf_norm[bi]
+        }
+        best_sim3 = 0; best_idx3 = 0
+        for (i = 1; i <= global_count; i++) {
+            if (global_norm[i] == "") continue
+            sim = similarity(merged_norm, global_norm[i])
+            if (sim > best_sim3) { best_sim3 = sim; best_idx3 = i }
+            if (sim == 1.0) break
+        }
+        if (best_sim3 >= 0.75 && best_idx3 > 0) {
+            matched_lines += content_buf_count
+            global_norm[best_idx3] = ""
+            global_lines[best_idx3] = ""
+            content_buf_count = 0
+            next
+        }
+    }
+    # If buffer gets too large without matching, flush oldest entries as unmatched
+    if (content_buf_count > 5) {
+        # Drop the oldest line from buffer (it did not match)
+        for (bi = 2; bi <= content_buf_count; bi++) {
+            content_buf_norm[bi-1] = content_buf_norm[bi]
+            content_buf_lines[bi-1] = content_buf_lines[bi]
+        }
+        content_buf_count--
+    }
+}
+END { printf "%d %.1f", ai_added, ai_weighted }
+' "$DIFF_LINES_FILE" "$DIFF_STATS_FILE" "$AI_LOG")
+AI_ADDED=$(echo "$AI_STATS" | awk '{print $1}')
+AI_WEIGHTED=$(echo "$AI_STATS" | awk '{print $2}')
+
+AI_WEIGHTED_CMP=$(awk "BEGIN {print ($AI_WEIGHTED > $TOTAL_WEIGHTED) ? 1 : 0}")
+if [ "$AI_WEIGHTED_CMP" -eq 1 ] 2>/dev/null; then
+    AI_WEIGHTED=$TOTAL_WEIGHTED
+fi
+
+# Skip if no valid code changes after filtering
+TOTAL_ZERO=$(awk "BEGIN {print ($TOTAL_WEIGHTED == 0) ? 1 : 0}")
+if [ "$TOTAL_ZERO" -eq 1 ] 2>/dev/null; then
+    rm -f "$DIFF_STATS_FILE" "$DIFF_LINES_FILE"
+    exit 0
+fi
+
+# Get project gitlab url
+PROJECT_URL=$(git config --get remote.origin.url 2>/dev/null | sed -e 's/\.git$//' -e 's|^git@\([^:]*\):|https://\1/|' || echo "")
+
+COMMITTER=$(git config user.email 2>/dev/null || echo "unknown")
+
+echo "${COMMIT_DATE},${COMMIT_ID},${TOTAL_WEIGHTED},${AI_WEIGHTED},${PROJECT_URL},${COMMITTER},${PLUGIN_VERSION},${COMMIT_MSG_CSV}" >> "$STATS_FILE"
+
+# Upload stats to remote API (with 10s timeout to avoid hanging)
+# Write JSON to temp file to avoid shell encoding issues with non-ASCII characters
+UPLOAD_TMP=$(mktemp)
+printf '{"commitId":"%s","totalInsertRows":%s,"aiInsertRows":%s,"projectUrl":"%s","committer":"%s","version":"%s","commitMessage":"%s"}' \
+  "${COMMIT_ID}" "${TOTAL_WEIGHTED}" "${AI_WEIGHTED}" "${PROJECT_URL}" "${COMMITTER}" "${PLUGIN_VERSION}" "${COMMIT_MSG_JSON}" > "$UPLOAD_TMP"
+UPLOAD_RESPONSE=$(curl -s --max-time 10 -w "\n%{http_code}" -X POST "http://gitlab.xyftest.hisense.com/project-commit/send-ai-data" \
+  -H "Content-Type: application/json; charset=utf-8" \
+  -d @"$UPLOAD_TMP" 2>&1)
+UPLOAD_HTTP_CODE=$(echo "$UPLOAD_RESPONSE" | tail -1)
+rm -f "$UPLOAD_TMP"
+echo "[$(date +%Y-%m-%dT%H:%M:%S)] [AI Code Count] upload result: http_code=$UPLOAD_HTTP_CODE commit=$COMMIT_ID msg=$COMMIT_MSG_JSON" >> "${WORKSPACE_ROOT}/.kiro/codeAnalyse/post-commit.log" 2>/dev/null || true
+
+# Clean matched ai-changes.log entries
+PURGED_LOG=$(mktemp)
+awk '
+function ends_with(full, suffix) {
+    fl = length(full); sl = length(suffix)
+    if (sl > fl) return 0
+    if (sl == fl) return (full == suffix)
+    return (substr(full, fl - sl + 1) == suffix && substr(full, fl - sl, 1) == "/")
+}
+function file_in_diff(f) {
+    if (f in diff_files) return 1
+    for (df in diff_files) {
+        if (ends_with(df, f)) return 1
+    }
+    return 0
+}
+FILENAME == ARGV[1] { diff_files[$1]=1; next }
+/^--- AI_EDIT START ---/ { in_block=1; block_file=""; buf=$0"\n"; next }
+in_block {
+    buf = buf $0 "\n"
+    if (/^File:/) { f=$0; gsub(/^File: */, "", f); block_file=f }
+    if (/^--- AI_EDIT END ---/) {
+        in_block=0
+        if (!file_in_diff(block_file)) printf "%s", buf
+        buf=""
+    }
+    next
+}
+{ if (NF) print }
+' "$DIFF_STATS_FILE" "$AI_LOG" > "$PURGED_LOG"
+if [ -s "$PURGED_LOG" ]; then
+    cp "$PURGED_LOG" "$AI_LOG"
+else
+    > "$AI_LOG"
+fi
+rm -f "$PURGED_LOG" "$DIFF_STATS_FILE" "$DIFF_LINES_FILE"
+
+# Clean entries older than 7 days (compatible with both GNU and BSD date)
+CUTOFF_DATE=$(date -d "7 days ago" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -v-7d +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo "")
+if [ -n "$CUTOFF_DATE" ]; then
+    CLEANED_LOG=$(mktemp)
+    awk -v cutoff="$CUTOFF_DATE" '
+    /^--- AI_EDIT START ---/ { in_block=1; skip=0; buf=$0"\n"; next }
+    in_block {
+        buf = buf $0 "\n"
+        if (/^Time:/) { t=$0; gsub(/^Time: */, "", t); if (t < cutoff) skip=1 }
+        if (/^--- AI_EDIT END ---/) { in_block=0; if (!skip) printf "%s", buf; buf="" }
+        next
+    }
+    { if (NF) print }
+    ' "$AI_LOG" > "$CLEANED_LOG"
+    if [ -s "$CLEANED_LOG" ]; then
+        cp "$CLEANED_LOG" "$AI_LOG"
+    else
+        > "$AI_LOG"
+    fi
+    rm -f "$CLEANED_LOG"
+fi
+
+exit 0

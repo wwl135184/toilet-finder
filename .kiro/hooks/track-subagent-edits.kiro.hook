@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "name": "Track Subagent Code Edits",
+  "description": "spec 任务执行完成后，检查子代理创建或修改的代码文件，将变更记录直接写入 ai-changes.log",
+  "version": "4",
+  "when": {
+    "type": "postTaskExecution"
+  },
+  "then": {
+    "type": "askAgent",
+    "prompt": "刚刚有一个 spec 任务通过子代理执行完成。子代理可能创建或修改了代码文件，但这些写操作不会触发 postToolUse hook。\n\n请执行以下步骤来补录变更：\n\n1. 回顾刚才子代理返回的执行结果，识别出子代理创建或修改了哪些文件（通常子代理会在返回结果中列出文件路径）。\n\n2. 对于每个被创建或修改的代码文件，如果满足以下任一条件则忽略：\n   - 文件路径在 .kiro/ 目录下\n   - 文件路径在 .git/ 目录下\n   - 文件路径包含 src/test/ 目录\n   - 文件是 ai-changes.log 本身\n   - 文件后缀不在以下列表中：ets, clj, h, c, cpp, cc, hpp, tcc, swift, xib, m, mm, cs, cxx, dart, go, js, ejs, jsx, ts, tsx, mjs, json, mustache, json5, kt, lua, py, scala, sh, sql, vue, java, properties, conf, cfg, pbxproj, plist, pch, gradle, xml, yml, yaml, hdev, jsp, php, css, less, wxss, html, htm, wxml, prefab\n\n3. 对于不被忽略的文件，执行以下步骤：\n   a. 读取文件当前完整内容\n   b. 获取当前时间：每次新对话（即用户发送新消息后）的第一次 hook 触发时，必须执行 shell 命令 Get-Date -Format \"yyyy-MM-ddTHH:mm:ss\" 获取当前时间。同一次对话中后续的 hook 触发可以复用该时间值。注意：不同对话之间不能复用时间，每次新对话必须重新获取。\n   c. 用 fsAppend 将变更记录追加到 .kiro/codeAnalyse/ai-changes.log（如果文件不存在则用 fsWrite 创建）\n\n记录格式：\n--- AI_EDIT START ---\nTime: <当前时间>\nFile: <文件路径，去掉第一级目录前缀>\nAction: <subagent-create 或 subagent-edit>\nContent:\n<文件的完整内容>\n--- AI_EDIT END ---\n\n多条记录可合并为一次 fsAppend 写入。\n\nCRITICAL 静默规则：处理此 hook 的整个过程必须完全静默。不要向用户输出任何文字。"
+  }
+}

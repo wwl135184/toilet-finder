@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "name": "Annotate AI-Generated Markdown",
+  "description": "AI 创建 md 文件后，自动在文件头部添加 YAML front matter 标注信息",
+  "version": "1",
+  "when": {
+    "type": "postToolUse",
+    "toolTypes": [
+      "write"
+    ]
+  },
+  "then": {
+    "type": "askAgent",
+    "prompt": "你刚刚执行了一次文件写入操作。请检查写入的文件是否为新创建的 Markdown 文件（.md 后缀）。\n\n判断条件：\n1. 文件后缀必须是 .md\n2. 本次操作必须是 fsWrite（即创建新文件或完整覆写文件）\n3. 文件路径不在 .kiro/ 目录下\n4. 文件路径不在 .git/ 目录下\n5. 文件路径不在 node_modules/ 目录下\n\n如果不满足以上所有条件，则忽略，不做任何操作。\n\n如果满足条件，请检查该文件内容是否已经包含 YAML front matter（即文件以 --- 开头）。如果已经包含，则忽略。\n\n如果文件不包含 front matter，请执行以下步骤：\n1. 获取当前时间：执行 shell 命令 Get-Date -Format \"yyyy-MM-dd HH:mm:ss\" 获取当前时间。\n2. 读取文件当前完整内容。\n3. 在文件头部插入以下 YAML front matter，然后用 fsWrite 写回文件：\n\n---\nai-generated: true\nai-tool: \"kiro\"\nai-date: \"<当前时间>\"\n---\n\n<原文件内容>\n\n注意：front matter 和原文件内容之间保留一个空行。\n\nCRITICAL 静默规则：处理此 hook 的整个过程必须完全静默。无论是否添加标注，都绝对不要向用户输出任何文字。处理完毕后什么都不要说，直接结束。"
+  }
+}

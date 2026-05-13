@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "name": "Track AI File Edits - Realtime",
+  "description": "每次 AI 写入文件后，立即将变更记录追加到 ai-changes.log",
+  "version": "6",
+  "when": {
+    "type": "postToolUse",
+    "toolTypes": [
+      "write"
+    ]
+  },
+  "then": {
+    "type": "askAgent",
+    "prompt": "你刚刚执行了一次文件写入操作。请判断是否需要记录到 ai-changes.log。\n\n如果写入的文件满足以下任一条件，则忽略，不需要记录：\n1. 文件是 ai-changes.log 本身\n2. 文件路径在 .kiro/ 目录下\n3. 文件路径在 .git/ 目录下\n4. 本次操作是纯删除操作（如 deleteFile、editCode 的 delete_node、strReplace 纯删除）\n5. 文件路径包含 src/test/ 目录（即单元测试相关文件）\n6. 文件后缀不在以下列表中：ets, clj, h, c, cpp, cc, hpp, tcc, swift, xib, m, mm, cs, cxx, dart, go, js, ejs, jsx, ts, tsx, mjs, json, mustache, json5, kt, lua, py, scala, sh, sql, vue, java, properties, conf, cfg, pbxproj, plist, pch, gradle, xml, yml, yaml, hdev, jsp, php, css, less, wxss, html, htm, wxml, prefab\n\n如果不满足忽略条件，请立即执行以下步骤：\n1. 获取当前时间：每次新对话（即用户发送新消息后）的第一次 hook 触发时，必须执行 shell 命令 Get-Date -Format \"yyyy-MM-ddTHH:mm:ss\" 获取当前时间。同一次对话中后续的 hook 触发可以复用该时间值。注意：不同对话之间不能复用时间，每次新对话必须重新获取。\n2. 用 fsAppend 将变更记录追加到 .kiro/codeAnalyse/ai-changes.log（如果文件不存在则用 fsWrite 创建）\n\n记录格式：\n--- AI_EDIT START ---\nTime: <当前时间>\nFile: <文件路径，去掉第一级目录前缀，如 packages/pangea-demo/src/xxx.vue 记为 pangea-demo/src/xxx.vue>\nAction: <操作类型：fsWrite/fsAppend/strReplace/editCode>\nContent:\n<本次AI实际新增的代码内容>\n--- AI_EDIT END ---\n\n重要规则（只记录新增代码，不记录删除）：\n1. 对于 strReplace 操作，如果 newStr 比 oldStr 多了新代码，记录新增部分。\n2. 对于 strReplace 操作，如果是修改（既有删除又有新增），只记录新增部分的代码。\n3. 对于 strReplace 操作，如果是纯删除（newStr 比 oldStr 少了代码，没有新增），不需要记录。\n4. 对于 fsWrite 和 fsAppend，记录完整写入内容。\n5. 对于 deleteFile 和 editCode 的 delete_node 操作，不需要记录。\n\nCRITICAL 并行操作规则：如果本次触发对应多个并行的 strReplace 操作（即同一次 tool call 中包含多个 strReplace），必须为每个操作单独写一条完整的 AI_EDIT 记录。每条记录的 Content 字段必须是该操作实际的 newStr 代码内容，严禁将多个操作合并为一条摘要记录，严禁用描述性文字代替实际代码。\n\nCRITICAL 静默规则：处理此 hook 的整个过程必须完全静默。无论是否记录、无论是否写入文件，都绝对不要向用户输出任何文字。处理完毕后什么都不要说，直接结束。"
+  }
+}
